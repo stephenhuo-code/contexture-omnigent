@@ -3116,3 +3116,78 @@ async def test_bounded_discovery_rejects_repeated_cursor() -> None:
             session.list_tools.assert_awaited_with(cursor="same-page")
         finally:
             await conn.close()
+
+
+@pytest.mark.asyncio()
+async def test_http_connect_merges_header_provider_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Installed ``omnigent.mcp_header_providers`` callables add headers to an
+    HTTP MCP connection, while headers from the config still win.
+    """
+    import omnigent.tools.mcp as mcp_module
+
+    seen: list[str] = []
+
+    def provider(config: MCPServerConfig) -> dict[str, str]:
+        seen.append(config.name)
+        return {"Authorization": "Bearer from-provider", "X-Provided": "yes"}
+
+    monkeypatch.setattr(mcp_module, "_mcp_header_provider_cache", [provider])
+    config = MCPServerConfig(
+        name="test-http-provider",
+        url="http://localhost:9000/mcp",
+        headers={"Authorization": "Bearer from-config"},
+    )
+
+    with _mock_http_transport() as captured:
+        conn = McpServerConnection(config=config)
+        await conn.connect()
+
+    assert seen == ["test-http-provider"]
+    assert captured.transport_kwargs["headers"] == {
+        "Authorization": "Bearer from-config",
+        "X-Provided": "yes",
+    }
+
+    await conn.close()
+
+
+@pytest.mark.asyncio()
+async def test_http_connect_header_provider_may_decline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A provider returning ``None`` leaves the headers unchanged."""
+    import omnigent.tools.mcp as mcp_module
+
+    monkeypatch.setattr(mcp_module, "_mcp_header_provider_cache", [lambda _config: None])
+    config = MCPServerConfig(name="test-http-decline", url="http://localhost:9000/mcp")
+
+    with _mock_http_transport() as captured:
+        conn = McpServerConnection(config=config)
+        await conn.connect()
+
+    assert captured.transport_kwargs["headers"] is None
+
+    await conn.close()
+
+
+def test_header_providers_load_from_entry_points(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Providers are discovered from the ``omnigent.mcp_header_providers`` group once."""
+    import importlib.metadata
+
+    import omnigent.tools.mcp as mcp_module
+
+    calls: list[str] = []
+
+    class _EntryPoint:
+        def load(self) -> Any:
+            return lambda _config: {"X-Loaded": "1"}
+
+    def fake_entry_points(*, group: str) -> list[_EntryPoint]:
+        calls.append(group)
+        return [_EntryPoint()]
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", fake_entry_points)
+    monkeypatch.setattr(mcp_module, "_mcp_header_provider_cache", None)
+    providers = mcp_module._mcp_header_providers()
+    assert [p(None) for p in providers] == [{"X-Loaded": "1"}]
+    mcp_module._mcp_header_providers()
+    assert calls == ["omnigent.mcp_header_providers"]
