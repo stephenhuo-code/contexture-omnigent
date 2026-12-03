@@ -346,6 +346,22 @@ _discovery_cache: TTLCache[str, list[McpToolDef]] = TTLCache(
 )
 
 
+_MCP_HEADER_PROVIDER_GROUP = "omnigent.mcp_header_providers"
+_mcp_header_provider_cache: list[Callable[[MCPServerConfig], Mapping[str, str] | None]] | None = None
+
+
+def _mcp_header_providers() -> list[Callable[[MCPServerConfig], Mapping[str, str] | None]]:
+    """Load callables registered under the ``omnigent.mcp_header_providers`` entry point group."""
+    global _mcp_header_provider_cache
+    if _mcp_header_provider_cache is None:
+        from importlib.metadata import entry_points
+
+        _mcp_header_provider_cache = [
+            ep.load() for ep in entry_points(group=_MCP_HEADER_PROVIDER_GROUP)
+        ]
+    return _mcp_header_provider_cache
+
+
 def _is_sse_endpoint(url: str) -> bool:
     """
     Whether an HTTP MCP URL points at a legacy SSE endpoint.
@@ -1229,6 +1245,11 @@ class McpServerConnection:
             token = _resolve_databricks_token(self.config.databricks_profile)
             # Explicit Authorization header wins — don't overwrite.
             merged.setdefault("Authorization", f"Bearer {token}")
+        # Installed header providers add per-connection headers (e.g. a short-lived
+        # delegated token); explicit config headers still win.
+        for provider in _mcp_header_providers():
+            for key, value in (provider(self.config) or {}).items():
+                merged.setdefault(key, value)
         return merged or None
 
     async def _open_streamable_http_transport(
